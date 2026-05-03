@@ -1,0 +1,295 @@
+import random, math, torch, cv2, kornia, os
+import numpy as np
+from skimage.color import rgb2hsv, hsv2rgb
+from skimage.transform import pyramid_gaussian
+
+
+def _apply(func, x):
+
+    if isinstance(x, (list, tuple)):
+        return [_apply(func, x_i) for x_i in x]
+    elif isinstance(x, dict):
+        y = {}
+        for key, value in x.items():
+            y[key] = _apply(func, value)
+        return y
+    else:
+        return func(x)
+
+
+def shift_crop(*args, M, img_size=320):
+
+    def _shift_crop(img):
+        img = cv2.warpAffine(img, M, (img.shape[1], img.shape[0]), flags=cv2.INTER_LINEAR)
+        margin = int((img.shape[1] - img_size)/2)
+        return img[margin:margin+img_size,margin:margin+img_size,:]
+
+    return _apply(_shift_crop, args)
+
+def crop(*args):
+    # args = [input, target]
+    def _get_shape(*args):
+        if isinstance(args[0], (list, tuple)):
+            return _get_shape(args[0][0])
+        elif isinstance(args[0], dict):
+            return _get_shape(list(args[0].values())[0])
+        else:
+            return args[0].shape
+
+    h, w, _ = _get_shape(args)
+
+    height = int(h * math.sin(45 / 180 * np.pi)) - 1
+    if height % 2 == 1:
+        height = height - 1
+    start = int((h - height) / 2)
+
+    def _crop(img):
+        if img.ndim == 2:
+            return img[start:start+height, start:start+height]
+        else:
+            return img[start:start+height, start:start+height, :]
+
+    return _apply(_crop, args)
+
+
+def add_noise(image, std=0.01, rgb_range=255.0, peak=256, mode='gaussian'):
+    if mode == 'gaussian':
+        image = image.astype(np.float32) / rgb_range
+        noisy = image + np.random.normal(0, std, image.shape)
+        noisy = (noisy * rgb_range).clip(0, rgb_range).astype(np.uint8)
+    elif mode == 'poisson':
+        image = image.astype(np.float32) / rgb_range
+        noisy = np.random.poisson(image * peak) / peak
+        noisy = (noisy * rgb_range).clip(0, rgb_range).astype(np.uint8)
+    else:
+        print('Not implement {} noise'.format(mode))
+    return noisy
+
+
+def add_gaussian(image, std=None, peak=None, rgb_range=255.0):
+    image = image.astype(np.float32) / rgb_range
+    noisy = image + np.random.normal(0, std, image.shape)
+    noisy = (noisy * rgb_range).clip(0, rgb_range).astype(np.uint8)
+    return noisy
+
+
+def add_poisson(image, std=None, peak=None, rgb_range=255.0):
+    image = image.astype(np.float32) / rgb_range
+    noisy = np.random.poisson(image * peak) / peak
+    noisy = (noisy * rgb_range).clip(0, rgb_range).astype(np.uint8)
+    return noisy
+
+def add_noise_real(image):
+    std = random.uniform(0.001, 0.05)
+    peak = random.randint(256, 1024)
+    add_fuc = random.choice((add_gaussian, add_poisson))
+
+    noisy = add_fuc(image=image, std=std, peak=peak)
+    return noisy
+
+
+def rotate(image, angle, center=None, scale=1.0):
+    # from imutils.rotate
+    # grab the dimensions of the image
+    (h, w) = image.shape[:2]
+
+    # if the center is None, initialize it as the center of
+    # the image
+    if center is None:
+        center = (w // 2, h // 2)
+
+    # perform the rotation
+    M = cv2.getRotationMatrix2D(center, angle, scale)
+    rotated = cv2.warpAffine(image, M, (w, h))
+
+    # return the rotated image
+    return rotated
+
+
+def augment(*args, rgb_range=255):
+
+    amp_factor = np.random.uniform(0.5, 1.5)
+    def saturation(img):
+        hsv_img = rgb2hsv(img)
+        hsv_img[..., 1] *= amp_factor
+        img = hsv2rgb(hsv_img).clip(0, 1) * rgb_range
+        return img
+
+    rgb_order = list(range(3))
+    random.shuffle(rgb_order)
+    def shuffle_img(img):
+        shuffle = True
+        if rgb_order == list(range(3)):
+            shuffle = False
+        if shuffle and img.ndim > 2:
+            if img.shape[-1] == 3:  # RGB image only
+                img = img[..., rgb_order]
+        return img
+
+    methods = (saturation, shuffle_img)
+
+    angle = random.randint(0, 36) * 10
+    aug_method = random.choice(methods)
+
+    def _augment(img):
+        img = rotate(img, angle=angle)
+        img = aug_method(img)
+        return img.astype(np.float32)
+
+    return _apply(_augment, args)
+
+
+def augment_real(*args, rgb_range=255):
+
+    amp_factor = np.random.uniform(0.5, 1.5)
+    def saturation(img):
+        hsv_img = rgb2hsv(img)
+        hsv_img[..., 1] *= amp_factor
+        img = hsv2rgb(hsv_img).clip(0, 1) * rgb_range
+        return img
+
+    rgb_order = list(range(3))
+    random.shuffle(rgb_order)
+    def shuffle_img(img):
+        shuffle = True
+        if rgb_order == list(range(3)):
+            shuffle = False
+        if shuffle and img.ndim > 2:
+            if img.shape[-1] == 3:  # RGB image only
+                img = img[..., rgb_order]
+        return img
+
+    # https://github.com/THU-LYJ-Lab/DarkFeat/blob/6a9790b5621a913f51bedc83c13d46b99c150c2e/datasets/utils/photaug.py#L8
+    max_abs_change = 50
+    delta_brightness = random.uniform(-max_abs_change, max_abs_change)
+    def brightness(image):
+        return np.clip(image + delta_brightness, 0, 255)
+
+    strength_range=[0.3, 1.5]
+    delta_contrast = random.uniform(*strength_range)
+    def contrast(image):
+        mean = image.mean()
+        return np.clip((image - mean) * delta_contrast + mean, 0, 255)
+
+    def equal(image):
+        return image
+
+    methods = (saturation, brightness, contrast, equal)
+
+    angle = random.randint(0, 360)
+    aug_method1 = random.choice(methods)
+    aug_method2 = random.choice(methods)
+
+    def _augment(img):
+        img = shuffle_img(img)
+        img = rotate(img, angle=angle)
+        img = aug_method1(img)
+        img = aug_method2(img)
+        return img.astype(np.float32)
+
+    return _apply(_augment, args)
+
+
+
+def augment_old(*args, hflip=True, rot=True, shuffle=True, change_saturation=True, rgb_range=255):
+    """augmentation consistent to input and target"""
+
+    choices = (False, True)
+
+    hflip = hflip and random.choice(choices)
+    vflip = rot and random.choice(choices)
+    rot90 = rot and random.choice(choices)
+
+    if shuffle:
+        rgb_order = list(range(3))
+        random.shuffle(rgb_order)
+        if rgb_order == list(range(3)):
+            shuffle = False
+
+    if change_saturation:
+        amp_factor = np.random.uniform(0.5, 1.5)
+
+    def _augment(img):
+        if hflip: img = img[:, ::-1, :]
+        if vflip: img = img[::-1, :, :]
+        if rot90: img = img.transpose(1, 0, 2)
+        if shuffle and img.ndim > 2:
+            if img.shape[-1] == 3:  # RGB image only
+                img = img[..., rgb_order]
+
+        if change_saturation:
+            hsv_img = rgb2hsv(img)
+            hsv_img[..., 1] *= amp_factor
+            img = hsv2rgb(hsv_img).clip(0, 1) * rgb_range
+
+        return img.astype(np.float32)
+
+    return _apply(_augment, args)
+
+
+def pad(img, divisor=4, pad_width=None, negative=False):
+
+    def _pad_numpy(img, divisor=4, pad_width=None, negative=False):
+        if pad_width is None:
+            (h, w, _) = img.shape
+            pad_h = -h % divisor
+            pad_w = -w % divisor
+            pad_width = ((0, pad_h), (0, pad_w), (0, 0))
+
+        img = np.pad(img, pad_width, mode='edge')
+
+        return img, pad_width
+
+    def _pad_tensor(img, divisor=4, pad_width=None, negative=False):
+
+        n, c, h, w = img.shape
+        if pad_width is None:
+            pad_h = -h % divisor
+            pad_w = -w % divisor
+            pad_width = (0, pad_w, 0, pad_h)
+        else:
+            try:
+                pad_h = pad_width[0][1]
+                pad_w = pad_width[1][1]
+                if isinstance(pad_h, torch.Tensor):
+                    pad_h = pad_h.item()
+                if isinstance(pad_w, torch.Tensor):
+                    pad_w = pad_w.item()
+
+                pad_width = (0, pad_w, 0, pad_h)
+            except:
+                pass
+
+            if negative:
+                pad_width = [-val for val in pad_width]
+
+        img = torch.nn.functional.pad(img, pad_width, 'reflect')
+
+        return img, pad_width
+
+    if isinstance(img, np.ndarray):
+        return _pad_numpy(img, divisor, pad_width, negative)
+    else:   # torch.Tensor
+        return _pad_tensor(img, divisor, pad_width, negative)
+
+def np2tensor(*args):
+    def _np2tensor(x):
+        np_transpose = np.ascontiguousarray(x.transpose(2, 0, 1))
+        tensor = torch.from_numpy(np_transpose)
+        return tensor
+    return _apply(_np2tensor, args)
+
+def np2tensor_evl(*args):
+    def _np2tensor(x):
+        np_transpose = np.ascontiguousarray(x.transpose(2, 0, 1))
+        tensor = torch.from_numpy(np_transpose)
+        tensor = tensor.unsqueeze(0).type(torch.FloatTensor).cuda()
+        return tensor
+    return _apply(_np2tensor, args)
+
+def to(*args, device=None, dtype=torch.float):
+
+    def _to(x):
+        return x.to(device=device, dtype=dtype, non_blocking=True, copy=False)
+
+    return _apply(_to, args)
